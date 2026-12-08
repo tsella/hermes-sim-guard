@@ -256,4 +256,4 @@ hermes plugins validate ~/.hermes/plugins/hermes-sim-guard
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT — see [LICENSE](./LICENSE). Release history: [CHANGELOG.md](./CHANGELOG.md).
