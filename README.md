@@ -44,12 +44,12 @@ flowchart LR
     D --> E{"5. Soft-HURT<br/>Promotion Gate"}
     E -- "Gains > Regressions" --> F["Promote Edit + Record SIM Attempt<br/>Open Pre/Post Attribution Epoch"]
     E -- "Isolated Regressions" --> G["In-Round [iff] Scope Repair<br/>(re-check Soft-HURT)"]
-    E -- "Net Regression" --> H["Reject + Auto-Rollback via skill_ledger<br/>Log to Rejection Ledger L_g"]
+    E -- "Net Regression" --> H["Reject + Auto-Rollback via skill_manage<br/>Log to Rejection Ledger L_g"]
     F --> I["/hermes-sim-stats<br/>5 Core Metrics & Reports"]
     H --> I
 ```
 
-> **Zero prompt-cache penalty:** In the default `augment+gate` mode, `hermes-sim-guard` runs its hook on Hermes's background review worker thread and appends the SIM + GUARD context to the review fork's user message — leaving the foreground turn latency at **0 ms** and keeping **100% prompt-cache prefix parity** with your live conversation.
+> **Zero prompt-cache penalty:** In the default `augment+gate` mode, `hermes-sim-guard` injects the SIM + GUARD context into Hermes's background review fork user message — preserving **100% prompt-cache prefix parity** on your live conversation. Set `enable_llm_review: false` for strictly 0 ms foreground deterministic Layer-1 grading without auxiliary LLM calls.
 
 ---
 
@@ -73,7 +73,7 @@ This plugin combines two complementary November 2026 research papers on **Recurs
   2. **Paired Directional Regret Ranking (Analyze):** Computes $\Delta_{\text{hurt}}$ (newly broken rules) and $\Delta_{\text{gap}}$ (unsolved shortfalls) with $\mathrm{Priority}_t(c) = \Delta_{\text{hurt}} + \Delta_{\text{gap}} \in [0, 2]$, splitting rules into **Regressed** (wrap in `[iff <trigger>]`), **Unsolved Gap** (add procedure), and **Mastered** (pin so future edits cannot break them).
   3. **Group-Relative Candidate Pooling & `ContrastEvolve` (Propose):** Samples $M \ge 2$ competing edits from a strategy prompt pool $\mathcal{P}_{t,g}$, ranks them by standardized group advantage $\hat{A}_m$ (penalizing hurts more heavily than rewarding helps, $\beta > \gamma$), and contrasts best vs. worst candidates to evolve better editing prompts over time.
   4. **Soft-HURT Promotion Gate & Rejection Ledger (Gate):** Only promotes an edit when net gains strictly outweigh induced regressions ($\bar{S}(\tilde{W}) - \bar{S}(W_{t-1}) > \max(\mathrm{Hurt}, \mu_{\min})$). Isolated regressions trigger at most one in-round `[iff]` scope-narrowing repair; anything else is rejected, rolled back, and logged to a deduplicated rejection ledger $\mathcal{L}_g$ so the agent never repeats the same bad edit.
-- **In This Plugin (`guard_checklist.py`, `guard_regret.py`, `guard_propose_gate.py`):** Implements all four stages, automatically rolling back rejected live edits through Hermes's native `skill_ledger` snapshot store.
+- **In This Plugin (`guard_checklist.py`, `guard_regret.py`, `guard_propose_gate.py`):** Implements all four stages, automatically rolling back rejected live edits through Hermes's public `skill_manage` tool (which preserves Hermes's security scanner, write locks, and `skill_ledger` audit history).
 
 ---
 
@@ -97,7 +97,7 @@ Choose the balance of cost and rigor that fits your workflow via `plugins.entrie
 
 | Mode | How It Runs | Best For |
 |---|---|---|
-| **`augment+gate`** *(default)* | Keeps Hermes's fast warm-cache background review fork, injects the SIM notebook + GUARD regret/pinned-rules bundle via `pre_background_review`, and runs Soft-HURT gating + automatic `skill_ledger` rollback in `post_background_review`. | Everyday interactive use — lowest latency and token cost with full non-regression protection. |
+| **`augment+gate`** *(default)* | Keeps Hermes's fast warm-cache background review fork, injects the SIM notebook + GUARD regret/pinned-rules bundle via `pre_background_review`, and runs Soft-HURT gating + automatic `skill_manage` rollback in `post_background_review`. | Everyday interactive use — lowest latency and token cost with full non-regression protection. |
 | **`override`** | Skips Hermes's built-in single-pass skill fork via `pre_background_review → {"action": "skip"}` and runs GUARD's full $M \ge 2$ candidate pool + four-criterion critic + `ContrastEvolve` + Soft-HURT gate + in-round `[iff]` repair. | Heavy skill iteration, domain tuning, or evaluating competing skill rewrites systematically. |
 
 Both modes also hook `pre_curator_run` and `post_curator_run` so background skill curation respects pinned Mastered rules, `[iff]` guards, and the rejection ledger.
@@ -134,7 +134,7 @@ plugins:
         attribution_window: 20      # rolling Pre/Post window W (turns)
         playbook_max_chars: 2600    # GUARD skill body budget B_W
         enable_llm_review: true     # Layer-2 self-review & critic via sim_reviewer
-        auto_rollback: true         # auto-rollback Soft-HURT rejections via skill_ledger
+        auto_rollback: true         # auto-rollback Soft-HURT rejections via skill_manage
 
 # Optional: route self-review & evolution to a fast/cheap auxiliary model
 # (defaults to inheriting auxiliary.background_review)
@@ -155,7 +155,7 @@ auxiliary:
 /hermes-sim-stats attribution --window 20 --skill deploy-helper
 /hermes-sim-stats sim
 /hermes-sim-stats guard
-/hermes-sim-stats report --export ./sim-guard-report.md
+/hermes-sim-stats report --export sim-guard-report.md
 ```
 
 **From your shell (`hermes sim-stats` or standalone drop-in CLI):**
@@ -200,7 +200,7 @@ Hermes SIM + GUARD Telemetry (rolling window W=20, events=84)
 | `rejection_ledger_window` | `12` | Active rejection ledger entries $L_{\max}$ rendered into prompts |
 | `attribution_window` | `20` | Default rolling Pre/Post attribution window $W$ |
 | `enable_llm_review` | `true` | Enable LLM checklist & Layer-2 review (`false` uses deterministic Layer-1 only) |
-| `auto_rollback` | `true` | Automatically roll back Soft-HURT rejected edits via `skill_ledger` |
+| `auto_rollback` | `true` | Automatically roll back Soft-HURT rejected edits via `skill_manage` |
 | `checklist_min_tool_calls` | `1` | Minimum tool calls (or loaded skill) to trigger LLM checklist grading |
 
 ---
@@ -211,7 +211,9 @@ Hermes SIM + GUARD Telemetry (rolling window W=20, events=84)
 |---|---|
 | `plugin.yaml` | Manifest v2 metadata, hooks declaration, and `config_schema` |
 | `__init__.py` | `register(ctx)` entrypoint: auxiliary slots, 10 hooks, `/hermes-sim-stats`, `hermes sim-stats` |
-| `config.py` | Immutable `SimGuardConfig` parsed from `ctx.get_config` |
+| `constants.py` | Tokenized operational defaults, caps, timeouts, retention limits, and canonical semantic taxonomy |
+| `storage.py` | Cross-thread/cross-process file locking, atomic `0o600` JSON/JSONL I/O, O(W) tail reader, secret redaction |
+| `config.py` | Immutable `SimGuardConfig` parsed & bounds-clamped from `ctx.get_config` |
 | `sim_memory.py` | SIM root-cause ledger, deterministic merging, cross-model provenance, calibration stats |
 | `guard_checklist.py` | Pre-execution checklist $\mathcal{C}(q)$, Layer-1/2 self-review, $S(\tau)$ & $S^{\text{strict}}(\tau)$ |
 | `guard_regret.py` | Paired regret ranking ($\Delta_{\text{hurt}}$, $\Delta_{\text{gap}}$, $\mathrm{Priority}_t$) & trajectory contrasts |

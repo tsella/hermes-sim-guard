@@ -1,4 +1,4 @@
-"""Rolling Pre/Post Attribution Engine & Append-Only Telemetry Store.
+"""Rolling Pre/Post Attribution Engine & Lock-Protected Telemetry Store.
 
 Persists typed JSONL events under ``<plugin_data_dir>/telemetry.jsonl`` and computes
 rolling Pre/Post attribution across the **5 core quantitative metrics** for any rolling
@@ -16,15 +16,33 @@ window size ``W`` (default 20 eligible turns before/after each promoted skill ed
 
 from __future__ import annotations
 
-import json
-import threading
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
 
-
-def _now_iso() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+try:
+    from .constants import (
+        DEFAULT_ATTRIBUTION_WINDOW,
+        DEFAULT_PLAYBOOK_MAX_CHARS,
+        KEEP_TELEMETRY_EVENTS,
+        MAX_PRESERVED_EPOCH_EVENTS,
+        MAX_TELEMETRY_EVENTS,
+        PRESERVED_TELEMETRY_EVENT_TYPES,
+        REPORT_MAX_EPOCHS,
+        TRANSFER_CONTIGUOUS_WINDOW,
+    )
+    from .storage import append_jsonl_locked, now_iso, read_jsonl_tail, safe_finite_float
+except ImportError:
+    from constants import (
+        DEFAULT_ATTRIBUTION_WINDOW,
+        DEFAULT_PLAYBOOK_MAX_CHARS,
+        KEEP_TELEMETRY_EVENTS,
+        MAX_PRESERVED_EPOCH_EVENTS,
+        MAX_TELEMETRY_EVENTS,
+        PRESERVED_TELEMETRY_EVENT_TYPES,
+        REPORT_MAX_EPOCHS,
+        TRANSFER_CONTIGUOUS_WINDOW,
+    )
+    from storage import append_jsonl_locked, now_iso, read_jsonl_tail, safe_finite_float
 
 
 def _safe_mean(values: list[float]) -> Optional[float]:
@@ -44,58 +62,51 @@ def _pct_delta(post: Optional[float], pre: Optional[float]) -> Optional[float]:
 
 
 class TelemetryStore:
-    """Thread-safe append-only JSONL telemetry store for SIM+GUARD attribution."""
+    """Process- and thread-safe bounded JSONL telemetry store with O(limit) tail reads."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._lock = threading.Lock()
 
     def append(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         record = {
-            "ts": _now_iso(),
+            "ts": now_iso(),
             "event": event_type,
             **payload,
         }
-        with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        append_jsonl_locked(
+            self.path,
+            record,
+            max_lines=MAX_TELEMETRY_EVENTS,
+            keep_lines=KEEP_TELEMETRY_EVENTS,
+            preserve_predicate=lambda obj: obj.get("event") in PRESERVED_TELEMETRY_EVENT_TYPES,
+            max_preserved=MAX_PRESERVED_EPOCH_EVENTS,
+        )
         return record
 
-    def read_events(self, *, event_type: Optional[str] = None, limit: Optional[int] = None) -> list[dict[str, Any]]:
-        if not self.path.exists():
+    def read_events(
+        self,
+        *,
+        event_type: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Read events (read-only; uses O(limit) reverse chunk scanning when ``limit`` is set)."""
+        if limit is not None and limit <= 0:
             return []
-        rows: list[dict[str, Any]] = []
-        try:
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict) and (event_type is None or obj.get("event") == event_type):
-                    rows.append(obj)
-        except OSError:
-            return []
-        if limit is not None and limit > 0:
-            return rows[-limit:]
-        return rows
+        pred = (lambda obj: obj.get("event") == event_type) if event_type is not None else None
+        return read_jsonl_tail(self.path, limit=limit, predicate=pred)
 
 
 def compute_rolling_attribution(
     events: list[dict[str, Any]],
     *,
     sim_stats: Optional[dict[str, Any]] = None,
-    window: int = 20,
+    window: int = DEFAULT_ATTRIBUTION_WINDOW,
     skill_filter: Optional[str] = None,
-    playbook_max_chars: int = 2600,
+    playbook_max_chars: int = DEFAULT_PLAYBOOK_MAX_CHARS,
 ) -> dict[str, Any]:
     """Compute rolling Pre vs Post attribution across all 5 core quantitative metrics."""
     window = max(1, int(window))
 
-    # Index turn_graded events in chronological order alongside edit epochs.
     turns: list[tuple[int, dict[str, Any]]] = []
     epochs: list[tuple[int, dict[str, Any]]] = []
     gates: list[dict[str, Any]] = []
@@ -103,6 +114,8 @@ def compute_rolling_attribution(
     curator_runs: list[dict[str, Any]] = []
 
     for idx, ev in enumerate(events):
+        if not isinstance(ev, dict):
+            continue
         etype = ev.get("event")
         if etype == "turn_graded":
             if skill_filter:
@@ -127,7 +140,8 @@ def compute_rolling_attribution(
         elif etype == "curator_run":
             curator_runs.append(ev)
 
-    # Per-epoch Pre/Post slices (each epoch compares up to W turns strictly before vs after).
+    # Per-epoch Pre/Post slices bounded against adjacent epochs on overlapping skills.
+    # Only paired epochs (both pre_n > 0 and post_n > 0) contribute to aggregate Pre vs Post deltas.
     epoch_attributions: list[dict[str, Any]] = []
     all_pre_scores: list[float] = []
     all_post_scores: list[float] = []
@@ -140,37 +154,59 @@ def compute_rolling_attribution(
     all_pre_cache: list[float] = []
     all_post_cache: list[float] = []
 
-    for ep_idx, ep in epochs:
+    for ep_pos, (ep_idx, ep) in enumerate(epochs):
         ep_skills = set(ep.get("skills") or [])
-        # Prefer skill-matched turns when available, falling back to all turns in rolling window.
-        scoped_turns = [
-            (t_idx, t) for t_idx, t in turns
-            if not ep_skills or bool(set(t.get("skills_loaded") or []) & ep_skills)
-        ] or turns
-        pre_slice = [t for t_idx, t in scoped_turns if t_idx < ep_idx][-window:]
-        post_slice = [t for t_idx, t in scoped_turns if t_idx > ep_idx][:window]
+        if ep_skills:
+            scoped_turns = [
+                (t_idx, t)
+                for t_idx, t in turns
+                if bool(set(t.get("skills_loaded") or []) & ep_skills)
+            ]
+        else:
+            scoped_turns = turns
 
-        pre_s = [float(t.get("score", 0.0)) for t in pre_slice]
-        post_s = [float(t.get("score", 0.0)) for t in post_slice]
-        pre_st = [float(t.get("strict_score", 0.0)) for t in pre_slice]
-        post_st = [float(t.get("strict_score", 0.0)) for t in post_slice]
-        pre_tok = [float(t.get("total_tokens", 0)) for t in pre_slice if t.get("total_tokens") is not None]
-        post_tok = [float(t.get("total_tokens", 0)) for t in post_slice if t.get("total_tokens") is not None]
-        pre_it = [float(t.get("tool_iterations", 0)) for t in pre_slice]
-        post_it = [float(t.get("tool_iterations", 0)) for t in post_slice]
-        pre_cr = [float(t["cache_read_ratio"]) for t in pre_slice if t.get("cache_read_ratio") is not None]
-        post_cr = [float(t["cache_read_ratio"]) for t in post_slice if t.get("cache_read_ratio") is not None]
+        # Prevent adjacent edit epochs on the same skill from double-counting overlapping turns.
+        prev_bound = -1
+        for prev_idx, prev_ep in reversed(epochs[:ep_pos]):
+            prev_skills = set(prev_ep.get("skills") or [])
+            if not ep_skills or not prev_skills or (ep_skills & prev_skills):
+                prev_bound = prev_idx
+                break
+        next_bound: Optional[int] = None
+        for next_idx, next_ep in epochs[ep_pos + 1 :]:
+            next_skills = set(next_ep.get("skills") or [])
+            if not ep_skills or not next_skills or (ep_skills & next_skills):
+                next_bound = next_idx
+                break
 
-        all_pre_scores.extend(pre_s)
-        all_post_scores.extend(post_s)
-        all_pre_strict.extend(pre_st)
-        all_post_strict.extend(post_st)
-        all_pre_tokens.extend(pre_tok)
-        all_post_tokens.extend(post_tok)
-        all_pre_iters.extend(pre_it)
-        all_post_iters.extend(post_it)
-        all_pre_cache.extend(pre_cr)
-        all_post_cache.extend(post_cr)
+        pre_slice = [t for t_idx, t in scoped_turns if prev_bound < t_idx < ep_idx][-window:]
+        post_slice = [
+            t for t_idx, t in scoped_turns
+            if t_idx > ep_idx and (next_bound is None or t_idx < next_bound)
+        ][:window]
+
+        pre_s = [safe_finite_float(t.get("score"), 0.0) for t in pre_slice]
+        post_s = [safe_finite_float(t.get("score"), 0.0) for t in post_slice]
+        pre_st = [safe_finite_float(t.get("strict_score"), 0.0) for t in pre_slice]
+        post_st = [safe_finite_float(t.get("strict_score"), 0.0) for t in post_slice]
+        pre_tok = [safe_finite_float(t.get("total_tokens"), 0.0) for t in pre_slice if t.get("total_tokens") is not None]
+        post_tok = [safe_finite_float(t.get("total_tokens"), 0.0) for t in post_slice if t.get("total_tokens") is not None]
+        pre_it = [safe_finite_float(t.get("tool_iterations"), 0.0) for t in pre_slice]
+        post_it = [safe_finite_float(t.get("tool_iterations"), 0.0) for t in post_slice]
+        pre_cr = [safe_finite_float(t["cache_read_ratio"], 0.0) for t in pre_slice if t.get("cache_read_ratio") is not None]
+        post_cr = [safe_finite_float(t["cache_read_ratio"], 0.0) for t in post_slice if t.get("cache_read_ratio") is not None]
+
+        if pre_slice and post_slice:
+            all_pre_scores.extend(pre_s)
+            all_post_scores.extend(post_s)
+            all_pre_strict.extend(pre_st)
+            all_post_strict.extend(post_st)
+            all_pre_tokens.extend(pre_tok)
+            all_post_tokens.extend(post_tok)
+            all_pre_iters.extend(pre_it)
+            all_post_iters.extend(post_it)
+            all_pre_cache.extend(pre_cr)
+            all_post_cache.extend(post_cr)
 
         epoch_attributions.append({
             "ts": ep.get("ts"),
@@ -195,20 +231,20 @@ def compute_rolling_attribution(
         recent = [t for _, t in turns[-2 * window :]]
         mid = len(recent) // 2
         pre_half, post_half = recent[:mid], recent[mid:]
-        all_pre_scores = [float(t.get("score", 0.0)) for t in pre_half]
-        all_post_scores = [float(t.get("score", 0.0)) for t in post_half]
-        all_pre_strict = [float(t.get("strict_score", 0.0)) for t in pre_half]
-        all_post_strict = [float(t.get("strict_score", 0.0)) for t in post_half]
-        all_pre_tokens = [float(t.get("total_tokens", 0)) for t in pre_half if t.get("total_tokens") is not None]
-        all_post_tokens = [float(t.get("total_tokens", 0)) for t in post_half if t.get("total_tokens") is not None]
-        all_pre_iters = [float(t.get("tool_iterations", 0)) for t in pre_half]
-        all_post_iters = [float(t.get("tool_iterations", 0)) for t in post_half]
-        all_pre_cache = [float(t["cache_read_ratio"]) for t in pre_half if t.get("cache_read_ratio") is not None]
-        all_post_cache = [float(t["cache_read_ratio"]) for t in post_half if t.get("cache_read_ratio") is not None]
+        all_pre_scores = [safe_finite_float(t.get("score"), 0.0) for t in pre_half]
+        all_post_scores = [safe_finite_float(t.get("score"), 0.0) for t in post_half]
+        all_pre_strict = [safe_finite_float(t.get("strict_score"), 0.0) for t in pre_half]
+        all_post_strict = [safe_finite_float(t.get("strict_score"), 0.0) for t in post_half]
+        all_pre_tokens = [safe_finite_float(t.get("total_tokens"), 0.0) for t in pre_half if t.get("total_tokens") is not None]
+        all_post_tokens = [safe_finite_float(t.get("total_tokens"), 0.0) for t in post_half if t.get("total_tokens") is not None]
+        all_pre_iters = [safe_finite_float(t.get("tool_iterations"), 0.0) for t in pre_half]
+        all_post_iters = [safe_finite_float(t.get("tool_iterations"), 0.0) for t in post_half]
+        all_pre_cache = [safe_finite_float(t["cache_read_ratio"], 0.0) for t in pre_half if t.get("cache_read_ratio") is not None]
+        all_post_cache = [safe_finite_float(t["cache_read_ratio"], 0.0) for t in post_half if t.get("cache_read_ratio") is not None]
 
     # --- Metric 1: Checklist Obedience & Strict Pass Rate ---
-    overall_scores = [float(t.get("score", 0.0)) for _, t in turns]
-    overall_strict = [float(t.get("strict_score", 0.0)) for _, t in turns]
+    overall_scores = [safe_finite_float(t.get("score"), 0.0) for _, t in turns]
+    overall_strict = [safe_finite_float(t.get("strict_score"), 0.0) for _, t in turns]
     pre_s_mean, post_s_mean = _safe_mean(all_pre_scores), _safe_mean(all_post_scores)
     pre_st_mean, post_st_mean = _safe_mean(all_pre_strict), _safe_mean(all_post_strict)
     metric_1 = {
@@ -230,10 +266,21 @@ def compute_rolling_attribution(
     gate_repaired = sum(1 for g in gates if g.get("repaired"))
     gate_rejected = gate_total - gate_promoted
     gate_rollbacks = sum(1 for g in gates if g.get("rolled_back"))
-    total_hurt_ep = sum(int(g.get("hurt_count", 0)) for g in gates)
-    total_help_ep = sum(int(g.get("helped_count", 0)) for g in gates)
-    hurt_penalties = [float(g.get("hurt_penalty", 0.0)) for g in gates]
-    delta_hurts = [float(t["mean_delta_hurt"]) for _, t in turns if t.get("mean_delta_hurt") is not None]
+    total_hurt_ep = sum(max(0, int(g.get("hurt_count") or 0)) for g in gates)
+    total_help_ep = sum(max(0, int(g.get("helped_count") or 0)) for g in gates)
+    hurt_penalties = [safe_finite_float(g.get("hurt_penalty"), 0.0, minimum=0.0) for g in gates]
+    delta_hurts = [
+        safe_finite_float(t["mean_delta_hurt"], 0.0, minimum=0.0)
+        for _, t in turns
+        if t.get("mean_delta_hurt") is not None
+    ]
+    if total_help_ep > 0:
+        hurt_to_help_ratio: Optional[float] = round(total_hurt_ep / total_help_ep, 4)
+    elif total_hurt_ep == 0:
+        hurt_to_help_ratio = 0.0
+    else:
+        hurt_to_help_ratio = None
+
     metric_2 = {
         "name": "Directional Regret & Soft-HURT Gate Health",
         "gate_evaluations": gate_total,
@@ -245,7 +292,9 @@ def compute_rolling_attribution(
         "rollback_rate": round(gate_rollbacks / gate_total, 4) if gate_total else None,
         "mean_hurt_penalty": _safe_mean(hurt_penalties),
         "mean_delta_hurt": _safe_mean(delta_hurts),
-        "hurt_to_help_ratio": round(total_hurt_ep / total_help_ep, 4) if total_help_ep > 0 else (float(total_hurt_ep) if total_hurt_ep else 0.0),
+        "hurt_to_help_ratio": hurt_to_help_ratio,
+        "total_hurt_episodes": total_hurt_ep,
+        "total_helped_episodes": total_help_ep,
     }
 
     # --- Metric 3: SIM Prediction Calibration & Transfer Retention ---
@@ -284,10 +333,19 @@ def compute_rolling_attribution(
     # --- Metric 5: Skill Hygiene & Reuse ---
     loaded_events = [e for e in skill_events if e.get("action") == "loaded"]
     reuse_after_patch_hits = sum(1 for e in loaded_events if e.get("reuse_after_patch"))
-    patch_events = [e for e in skill_events if e.get("action") in {"patched", "patch", "created", "create", "edited", "edit"}]
-    sizes = [int(ep["skill_chars"]) for _, ep in epochs if isinstance(ep.get("skill_chars"), int)]
+    patch_events = [
+        e
+        for e in skill_events
+        if e.get("action") in {"patched", "patch", "created", "create", "edited", "edit"}
+        and not e.get("internal_rollback")
+    ]
+    sizes = [
+        int(ep["skill_chars"])
+        for _, ep in epochs
+        if isinstance(ep.get("skill_chars"), int) and not isinstance(ep.get("skill_chars"), bool)
+    ]
     within_budget = sum(1 for sz in sizes if sz <= playbook_max_chars)
-    total_mutations = max(len(epochs), len(patch_events))
+    total_mutations = max(len(epochs) + gate_rollbacks, len(patch_events), gate_total)
     metric_5 = {
         "name": "Skill Hygiene & Reuse",
         "skill_loads": len(loaded_events),
@@ -302,7 +360,7 @@ def compute_rolling_attribution(
     }
 
     return {
-        "generated_at": _now_iso(),
+        "generated_at": now_iso(),
         "window": window,
         "skill_filter": skill_filter,
         "event_count": len(events),
@@ -313,28 +371,34 @@ def compute_rolling_attribution(
             "4_execution_efficiency": metric_4,
             "5_skill_hygiene_reuse": metric_5,
         },
-        "epochs": epoch_attributions[-20:],
+        "epochs": epoch_attributions[-REPORT_MAX_EPOCHS:],
     }
 
 
 def _compute_transfer_retention_delta(turns: list[dict[str, Any]], *, key: str) -> Optional[float]:
-    """Mean score delta across adjacent turns where ``key`` (model or platform) changed."""
+    """Mean score delta across contiguous runs where ``key`` (model or platform) changed."""
     deltas: list[float] = []
-    prev_val = None
+    prev_val: Optional[str] = None
     prev_scores: list[float] = []
     for idx, t in enumerate(turns):
         val = str(t.get(key) or "").strip()
         if not val:
             continue
-        score = float(t.get("score", 0.0))
+        score = safe_finite_float(t.get("score"), 0.0)
         if prev_val is None:
             prev_val = val
             prev_scores = [score]
             continue
         if val != prev_val and prev_scores:
-            next_scores = [float(x.get("score", 0.0)) for x in turns[idx : idx + 5] if str(x.get(key) or "").strip() == val]
+            next_scores: list[float] = []
+            for nxt in turns[idx : idx + TRANSFER_CONTIGUOUS_WINDOW]:
+                nxt_val = str(nxt.get(key) or "").strip()
+                if nxt_val != val:
+                    break
+                next_scores.append(safe_finite_float(nxt.get("score"), 0.0))
             if next_scores:
-                deltas.append((sum(next_scores) / len(next_scores)) - (sum(prev_scores[-5:]) / len(prev_scores[-5:])))
+                prev_tail = prev_scores[-TRANSFER_CONTIGUOUS_WINDOW:]
+                deltas.append((sum(next_scores) / len(next_scores)) - (sum(prev_tail) / len(prev_tail)))
             prev_val = val
             prev_scores = [score]
         else:

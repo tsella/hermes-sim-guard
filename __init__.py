@@ -14,11 +14,11 @@ from typing import Any
 
 try:
     from .config import AUX_TASK_EVOLVER, AUX_TASK_REVIEWER, SimGuardConfig
-    from .reporter import build_arg_parser, handle_slash_command, run_report_command
+    from .reporter import handle_slash_command, run_report_command
     from .runtime import SimGuardRuntime
 except ImportError:
     from config import AUX_TASK_EVOLVER, AUX_TASK_REVIEWER, SimGuardConfig
-    from reporter import build_arg_parser, handle_slash_command, run_report_command
+    from reporter import handle_slash_command, run_report_command
     from runtime import SimGuardRuntime
 
 
@@ -68,7 +68,7 @@ def register(ctx: Any) -> None:
         "hermes-sim-stats",
         _slash_sim_stats,
         description="Show SIM+GUARD rolling Pre/Post attribution metrics, ledger, and reports",
-        args_hint="[summary|attribution|sim|guard|report] [--window N] [--skill NAME] [--format text|md|json] [--export PATH]",
+        args_hint="[summary|attribution|sim|guard|report] [--window N] [--skill NAME] [--format text|md|json] [--export FILE]",
         argument_mode="text",
     )
 
@@ -84,7 +84,11 @@ def register(ctx: Any) -> None:
         subparser.add_argument("--window", "-w", type=int, default=None, help="Rolling Pre/Post window W")
         subparser.add_argument("--skill", "-s", type=str, default=None, help="Filter attribution to one skill")
         subparser.add_argument(
-            "--format", "-f", dest="fmt", choices=("text", "md", "json"), default="text",
+            "--format",
+            "-f",
+            dest="fmt",
+            choices=("text", "md", "json"),
+            default=None,
             help="Output format (default: text; 'report' defaults to md)",
         )
         subparser.add_argument("--export", "-o", type=str, default=None, help="Write report output to path")
@@ -96,7 +100,7 @@ def register(ctx: Any) -> None:
             argv += ["--window", str(args.window)]
         if args.skill:
             argv += ["--skill", args.skill]
-        if args.fmt:
+        if args.fmt is not None:
             argv += ["--format", args.fmt]
         if args.export:
             argv += ["--export", args.export]
@@ -106,6 +110,9 @@ def register(ctx: Any) -> None:
                 default_data_dir=Path(ctx.state.data_dir),
                 default_window=cfg.attribution_window,
                 playbook_max_chars=cfg.playbook_max_chars,
+                allow_data_dir_override=True,
+                restrict_export_to_data_dir=False,
+                prog="hermes sim-stats",
             )
         )
 

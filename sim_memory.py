@@ -9,13 +9,44 @@ for transfer calibration.
 from __future__ import annotations
 
 import json
-import os
 import re
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
 
-SIM_SCHEMA_VERSION = 1
+try:
+    from .constants import (
+        MAX_SIM_ATTEMPTS_PER_PROBLEM,
+        MAX_SIM_PROBLEMS,
+        SIM_PROMPT_MAX_CHARS,
+        SIM_RENDER_WHAT_MAX_CHARS,
+        SIM_SCHEMA_VERSION,
+        SIM_WHAT_MAX_CHARS,
+    )
+    from .storage import (
+        atomic_write_text,
+        now_iso,
+        path_lock,
+        read_json_safe,
+        redact_and_clip,
+        update_json_locked,
+    )
+except ImportError:
+    from constants import (
+        MAX_SIM_ATTEMPTS_PER_PROBLEM,
+        MAX_SIM_PROBLEMS,
+        SIM_PROMPT_MAX_CHARS,
+        SIM_RENDER_WHAT_MAX_CHARS,
+        SIM_SCHEMA_VERSION,
+        SIM_WHAT_MAX_CHARS,
+    )
+    from storage import (
+        atomic_write_text,
+        now_iso,
+        path_lock,
+        read_json_safe,
+        redact_and_clip,
+        update_json_locked,
+    )
 
 SIM_GUIDANCE_RULES = (
     "SIM (Self-Improvement Memory) usage guidelines:\n"
@@ -30,47 +61,48 @@ SIM_GUIDANCE_RULES = (
 )
 
 
-def _now_iso() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
-
-
 def _normalize_root_cause(text: str) -> str:
-    cleaned = re.sub(r"\s+", " ", (text or "").strip().lower())
-    return cleaned
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _normalize_state(raw: dict[str, Any]) -> dict[str, Any]:
+    """Ensure required top-level keys have valid container/scalar types."""
+    raw["schema_version"] = _safe_int(raw.get("schema_version"), SIM_SCHEMA_VERSION)
+    raw["next_id"] = max(1, _safe_int(raw.get("next_id"), 1))
+    raw["round"] = max(0, _safe_int(raw.get("round"), 0))
+    if raw.get("carried_from") is not None and not isinstance(raw.get("carried_from"), dict):
+        raw["carried_from"] = None
+    else:
+        raw.setdefault("carried_from", None)
+    raw["aliases"] = (
+        {str(k): str(v) for k, v in raw["aliases"].items() if k and v}
+        if isinstance(raw.get("aliases"), dict)
+        else {}
+    )
+    problems = raw.get("problems")
+    raw["problems"] = [p for p in problems if isinstance(p, dict)] if isinstance(problems, list) else []
+    for prob in raw["problems"]:
+        if not isinstance(prob.get("attempts"), list):
+            prob["attempts"] = []
+        else:
+            prob["attempts"] = [a for a in prob["attempts"] if isinstance(a, dict)]
+    return raw
 
 
 class SimMemoryStore:
-    """Profile-scoped JSON ledger for Self-Improvement Memory."""
+    """Profile-scoped, lock-protected JSON ledger for Self-Improvement Memory."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-
-    def load(self) -> dict[str, Any]:
-        if not self.path.exists():
-            return self._empty()
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return self._empty()
-        if not isinstance(raw, dict):
-            return self._empty()
-        raw.setdefault("schema_version", SIM_SCHEMA_VERSION)
-        raw.setdefault("next_id", 1)
-        raw.setdefault("round", 0)
-        raw.setdefault("carried_from", None)
-        raw.setdefault("aliases", {})
-        raw.setdefault("problems", [])
-        return raw
-
-    def save(self, data: dict[str, Any]) -> None:
-        _atomic_write_json(self.path, data)
 
     @staticmethod
     def _empty() -> dict[str, Any]:
@@ -83,6 +115,16 @@ class SimMemoryStore:
             "problems": [],
         }
 
+    def load(self) -> dict[str, Any]:
+        """Read-only load of the SIM ledger (never creates lockfiles or mutates disk)."""
+        return _normalize_state(read_json_safe(self.path, self._empty))
+
+    def save(self, data: dict[str, Any]) -> None:
+        """Atomically persist ``data`` under the cross-thread/cross-process store lock."""
+        with path_lock(self.path):
+            serialized = json.dumps(_normalize_state(data), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            atomic_write_text(self.path, serialized)
+
     def resolve_problem_id(self, data: dict[str, Any], problem_id: Optional[str]) -> Optional[str]:
         if not problem_id:
             return None
@@ -94,7 +136,13 @@ class SimMemoryStore:
             current = str(aliases[current])
         return current
 
-    def _find_problem(self, data: dict[str, Any], *, problem_id: Optional[str], root_cause: str) -> Optional[dict[str, Any]]:
+    def _find_problem(
+        self,
+        data: dict[str, Any],
+        *,
+        problem_id: Optional[str],
+        root_cause: str,
+    ) -> Optional[dict[str, Any]]:
         problems = data.get("problems") or []
         resolved_id = self.resolve_problem_id(data, problem_id)
         if resolved_id:
@@ -104,7 +152,7 @@ class SimMemoryStore:
         norm = _normalize_root_cause(root_cause)
         if norm:
             for entry in problems:
-                if _normalize_root_cause(entry.get("name", "")) == norm:
+                if _normalize_root_cause(str(entry.get("name", ""))) == norm:
                     return entry
         return None
 
@@ -128,62 +176,74 @@ class SimMemoryStore:
         problem_id: Optional[str] = None,
         ledger_entry_ids: Optional[list[str]] = None,
         backfilled: bool = False,
+        ctx: Any = None,
     ) -> dict[str, Any]:
-        """Append an optimization attempt to an existing root-cause entry or open a new one."""
-        data = self.load()
-        data["round"] = int(data.get("round", 0)) + 1
-        round_num = data["round"]
+        """Atomically append an optimization attempt to an existing root-cause entry or open a new one."""
+        safe_root_cause = redact_and_clip((root_cause or "unspecified harness issue").strip(), 400, ctx=ctx)
+        safe_what = redact_and_clip((what or "").strip(), SIM_WHAT_MAX_CHARS, ctx=ctx)
+        clean_skills = list(dict.fromkeys(str(s).strip() for s in (skills or []) if str(s).strip()))
+        clean_files = list(files or [f"{s}/SKILL.md" for s in clean_skills])
+        clean_predicted = list(dict.fromkeys(str(p).strip() for p in (predicted or []) if str(p).strip()))
+        clean_fixed = list(dict.fromkeys(str(f).strip() for f in (fixed or []) if str(f).strip()))
+        clean_missed = list(dict.fromkeys(str(m).strip() for m in (missed or []) if str(m).strip()))
 
-        # Track cross-model / cross-domain continuation metadata (carried_from).
-        last_ctx = data.get("last_context") or {}
-        cur_ctx = {"domain": domain or "cli", "model": model or "", "provider": provider or ""}
-        if last_ctx and (
-            (model and last_ctx.get("model") and last_ctx.get("model") != model)
-            or (domain and last_ctx.get("domain") and last_ctx.get("domain") != domain)
-        ):
-            data["carried_from"] = {
-                "from": dict(last_ctx),
-                "into": dict(cur_ctx),
-                "switched_at_round": round_num,
-                "switched_at": _now_iso(),
+        def _mutate(raw: dict[str, Any]) -> dict[str, Any]:
+            data = _normalize_state(raw)
+            data["round"] = _safe_int(data.get("round"), 0) + 1
+            round_num = data["round"]
+
+            last_ctx = data.get("last_context") if isinstance(data.get("last_context"), dict) else {}
+            cur_ctx = {"domain": domain or "cli", "model": model or "", "provider": provider or ""}
+            if last_ctx and (
+                (model and last_ctx.get("model") and last_ctx.get("model") != model)
+                or (domain and last_ctx.get("domain") and last_ctx.get("domain") != domain)
+            ):
+                data["carried_from"] = {
+                    "from": dict(last_ctx),
+                    "into": dict(cur_ctx),
+                    "switched_at_round": round_num,
+                    "switched_at": now_iso(),
+                }
+            data["last_context"] = cur_ctx
+
+            entry = self._find_problem(data, problem_id=problem_id, root_cause=safe_root_cause)
+            if entry is None:
+                pid = f"P{_safe_int(data.get('next_id'), 1)}"
+                data["next_id"] = _safe_int(data.get("next_id"), 1) + 1
+                entry = {
+                    "id": pid,
+                    "name": safe_root_cause or "unspecified harness issue",
+                    "opened_round": round_num,
+                    "attempts": [],
+                }
+                data["problems"].append(entry)
+
+            attempt = {
+                "round": round_num,
+                "sample": sample,
+                "accepted": bool(accepted),
+                "backfilled": bool(backfilled),
+                "what": safe_what,
+                "files": clean_files,
+                "skills": clean_skills,
+                "predicted": clean_predicted,
+                "fixed": clean_fixed,
+                "missed": clean_missed,
+                "passed": _safe_int(passed, 0),
+                "total": _safe_int(total, 0),
+                "domain": domain or "cli",
+                "model": model or "",
+                "provider": provider or "",
+                "ledger_entry_ids": list(ledger_entry_ids or []),
+                "timestamp": now_iso(),
             }
-        data["last_context"] = cur_ctx
+            entry["attempts"].append(attempt)
+            self._deduplicate_problems(data)
+            self._compact_problems(data)
+            canonical_id = self.resolve_problem_id(data, entry["id"]) or entry["id"]
+            return {"problem_id": canonical_id, "round": round_num, "attempt": attempt}
 
-        entry = self._find_problem(data, problem_id=problem_id, root_cause=root_cause)
-        if entry is None:
-            pid = f"P{int(data.get('next_id', 1))}"
-            data["next_id"] = int(data.get("next_id", 1)) + 1
-            entry = {
-                "id": pid,
-                "name": (root_cause or "unspecified harness issue").strip(),
-                "opened_round": round_num,
-                "attempts": [],
-            }
-            data["problems"].append(entry)
-
-        attempt = {
-            "round": round_num,
-            "sample": sample,
-            "accepted": bool(accepted),
-            "backfilled": bool(backfilled),
-            "what": (what or "").strip()[:1000],
-            "files": list(files or [f"{s}/SKILL.md" for s in skills]),
-            "skills": list(dict.fromkeys(s for s in skills if s)),
-            "predicted": list(dict.fromkeys(p for p in (predicted or []) if p)),
-            "fixed": list(dict.fromkeys(f for f in (fixed or []) if f)),
-            "missed": list(dict.fromkeys(m for m in (missed or []) if m)),
-            "passed": int(passed),
-            "total": int(total),
-            "domain": domain or "cli",
-            "model": model or "",
-            "provider": provider or "",
-            "ledger_entry_ids": list(ledger_entry_ids or []),
-            "timestamp": _now_iso(),
-        }
-        entry["attempts"].append(attempt)
-        self._deduplicate_problems(data)
-        self.save(data)
-        return {"problem_id": entry["id"], "round": round_num, "attempt": attempt}
+        return update_json_locked(self.path, self._empty, _mutate)
 
     def _deduplicate_problems(self, data: dict[str, Any]) -> None:
         """Deterministically merge entries with identical normalized root-cause text, recording aliases."""
@@ -191,16 +251,50 @@ class SimMemoryStore:
         merged: list[dict[str, Any]] = []
         aliases = data.setdefault("aliases", {})
         for entry in data.get("problems") or []:
-            norm = _normalize_root_cause(entry.get("name", ""))
+            norm = _normalize_root_cause(str(entry.get("name", "")))
             if norm and norm in by_norm:
                 canonical = by_norm[norm]
                 canonical["attempts"].extend(entry.get("attempts") or [])
-                aliases[entry["id"]] = canonical["id"]
+                canonical["attempts"].sort(
+                    key=lambda a: (_safe_int(a.get("round"), 0), str(a.get("timestamp") or ""))
+                )
+                if entry.get("id") and entry["id"] != canonical.get("id"):
+                    aliases[str(entry["id"])] = str(canonical["id"])
             else:
                 if norm:
                     by_norm[norm] = entry
                 merged.append(entry)
         data["problems"] = merged
+
+    def _compact_problems(self, data: dict[str, Any]) -> None:
+        """Enforce bounded problem & attempt retention while pruning dangling aliases."""
+        problems = data.get("problems") or []
+        for prob in problems:
+            attempts = prob.get("attempts") or []
+            if len(attempts) > MAX_SIM_ATTEMPTS_PER_PROBLEM:
+                prob["attempts"] = attempts[-MAX_SIM_ATTEMPTS_PER_PROBLEM:]
+        if len(problems) > MAX_SIM_PROBLEMS:
+            # Retain the most recently updated problems, then restore opened_round order.
+            by_recency = sorted(
+                problems,
+                key=lambda p: max(
+                    (_safe_int(a.get("round"), 0) for a in (p.get("attempts") or [])),
+                    default=_safe_int(p.get("opened_round"), 0),
+                ),
+            )
+            kept = by_recency[-MAX_SIM_PROBLEMS:]
+            kept.sort(key=lambda p: _safe_int(p.get("opened_round"), 0))
+            data["problems"] = kept
+
+        valid_ids = {str(p.get("id") or "") for p in data.get("problems") or [] if p.get("id")}
+        aliases = data.get("aliases") or {}
+        if aliases:
+            pruned_aliases: dict[str, str] = {}
+            for src, dst in aliases.items():
+                resolved = self.resolve_problem_id(data, dst)
+                if resolved and resolved in valid_ids and src != resolved:
+                    pruned_aliases[src] = resolved
+            data["aliases"] = pruned_aliases
 
     def backfill_outcomes(
         self,
@@ -211,49 +305,54 @@ class SimMemoryStore:
         model: str = "",
         domain: str = "",
     ) -> int:
-        """Resolve open predicted outcomes on the latest accepted attempts touching ``skills_loaded``."""
-        if not skills_loaded and not passed_criteria and not failed_criteria:
+        """Atomically resolve open predicted outcomes on latest accepted attempts matching ``skills_loaded``."""
+        if not passed_criteria and not failed_criteria:
             return 0
-        data = self.load()
-        skill_set = set(skills_loaded)
-        passed_set = set(passed_criteria)
-        failed_set = set(failed_criteria)
-        updated = 0
-        for problem in data.get("problems") or []:
-            attempts = problem.get("attempts") or []
-            if not attempts:
-                continue
-            latest = attempts[-1]
-            if not latest.get("accepted"):
-                continue
-            attempt_skills = set(latest.get("skills") or [])
-            if skill_set and attempt_skills and not (skill_set & attempt_skills):
-                continue
-            predicted = latest.get("predicted") or []
-            if not predicted:
-                continue
-            fixed = set(latest.get("fixed") or [])
-            missed = set(latest.get("missed") or [])
-            changed = False
-            for pred in predicted:
-                if pred in passed_set and pred not in fixed:
-                    fixed.add(pred)
-                    missed.discard(pred)
-                    changed = True
-                elif pred in failed_set and pred not in missed and pred not in fixed:
-                    missed.add(pred)
-                    changed = True
-            if changed:
-                latest["fixed"] = sorted(fixed)
-                latest["missed"] = sorted(missed)
-                latest["passed"] = int(latest.get("passed", 0)) + len(passed_set)
-                latest["total"] = int(latest.get("total", 0)) + len(passed_set) + len(failed_set)
-                latest["backfilled"] = True
-                latest["observed_context"] = {"model": model, "domain": domain}
-                updated += 1
-        if updated:
-            self.save(data)
-        return updated
+        skill_set = {str(s).strip() for s in (skills_loaded or []) if str(s).strip()}
+        passed_set = {str(c).strip() for c in (passed_criteria or []) if str(c).strip()}
+        failed_set = {str(c).strip() for c in (failed_criteria or []) if str(c).strip()}
+        if not passed_set and not failed_set:
+            return 0
+
+        def _mutate(raw: dict[str, Any]) -> tuple[int, bool]:
+            data = _normalize_state(raw)
+            updated = 0
+            for problem in data.get("problems") or []:
+                attempts = problem.get("attempts") or []
+                if not attempts:
+                    continue
+                latest = attempts[-1]
+                if not latest.get("accepted"):
+                    continue
+                attempt_skills = {str(s).strip() for s in (latest.get("skills") or []) if str(s).strip()}
+                # Skill-scoped attempts only backfill from turns that actually loaded an overlapping skill.
+                if attempt_skills and not (skill_set & attempt_skills):
+                    continue
+                predicted = [str(p).strip() for p in (latest.get("predicted") or []) if str(p).strip()]
+                if not predicted:
+                    continue
+                fixed = set(latest.get("fixed") or [])
+                missed = set(latest.get("missed") or [])
+                changed = False
+                for pred in predicted:
+                    if pred in passed_set and pred not in fixed:
+                        fixed.add(pred)
+                        missed.discard(pred)
+                        changed = True
+                    elif pred in failed_set and pred not in missed and pred not in fixed:
+                        missed.add(pred)
+                        changed = True
+                if changed:
+                    latest["fixed"] = sorted(fixed)
+                    latest["missed"] = sorted(missed)
+                    latest["passed"] = len(fixed)
+                    latest["total"] = len(fixed) + len(missed)
+                    latest["backfilled"] = True
+                    latest["observed_context"] = {"model": model, "domain": domain}
+                    updated += 1
+            return updated, updated > 0
+
+        return int(update_json_locked(self.path, self._empty, _mutate))
 
     def render_for_prompt(
         self,
@@ -261,42 +360,85 @@ class SimMemoryStore:
         current_model: str = "",
         current_provider: str = "",
         current_domain: str = "",
-        max_chars: int = 6000,
+        max_chars: int = SIM_PROMPT_MAX_CHARS,
     ) -> str:
-        """Render the complete SIM ledger for proposer/selector/curator prompts (§3.2, App. D.2)."""
+        """Render the SIM ledger for proposer/selector/curator prompts, retaining newest rounds within budget."""
         data = self.load()
         problems = data.get("problems") or []
         if not problems:
             return ""
-        lines = ["### SELF-IMPROVEMENT MEMORY (SIM — arXiv:2611.18856)", SIM_GUIDANCE_RULES]
-        if carried := data.get("carried_from"):
+        header_lines = ["### SELF-IMPROVEMENT MEMORY (SIM — arXiv:2611.18856)", SIM_GUIDANCE_RULES]
+        if isinstance(data.get("carried_from"), dict):
+            carried = data["carried_from"]
             src = carried.get("from") or {}
             dst = carried.get("into") or {}
-            lines.append(
+            header_lines.append(
                 f"Context transfer detected at round {carried.get('switched_at_round')}: "
-                f"{src.get('provider','')}/{src.get('model','')} ({src.get('domain','')}) -> "
-                f"{dst.get('provider','')}/{dst.get('model','')} ({dst.get('domain','')})."
+                f"{src.get('provider', '')}/{src.get('model', '')} ({src.get('domain', '')}) -> "
+                f"{dst.get('provider', '')}/{dst.get('model', '')} ({dst.get('domain', '')})."
             )
         if current_model or current_domain:
-            lines.append(f"Current setting: provider={current_provider or '?'} model={current_model or '?'} domain={current_domain or '?'}")
-        lines.append("\nRecorded root-cause history:")
+            header_lines.append(
+                f"Current setting: provider={current_provider or '?'} "
+                f"model={current_model or '?'} domain={current_domain or '?'}"
+            )
+        header_lines.append("\nRecorded root-cause history:")
+        header_text = "\n".join(header_lines)
+
+        # Build per-problem formatted blocks and prioritize newest attempts when budget-constrained.
+        problem_blocks: list[tuple[int, str]] = []
         for prob in problems:
-            lines.append(f"- [{prob['id']}] {prob['name']} (opened round {prob.get('opened_round', '?')}):")
-            for att in prob.get("attempts") or []:
+            attempts = prob.get("attempts") or []
+            latest_round = max(
+                (_safe_int(a.get("round"), 0) for a in attempts),
+                default=_safe_int(prob.get("opened_round"), 0),
+            )
+            p_lines = [f"- [{prob.get('id', '?')}] {prob.get('name', '')} (opened round {prob.get('opened_round', '?')}):"]
+            for att in attempts:
                 status = "ACCEPTED" if att.get("accepted") else "REJECTED"
                 pred = ", ".join(att.get("predicted") or []) or "none"
                 fixed = ", ".join(att.get("fixed") or []) or "none"
                 missed = ", ".join(att.get("missed") or []) or "none"
                 skills = ", ".join(att.get("skills") or []) or "none"
-                lines.append(
-                    f"    r{att.get('round')} [{status} | {att.get('provider','')}/{att.get('model','')} | {att.get('domain','')}] "
-                    f"skills=({skills}) what={att.get('what','')[:220]} | "
-                    f"predicted=({pred}) fixed=({fixed}) missed=({missed}) score={att.get('passed',0)}/{att.get('total',0)}"
+                p_lines.append(
+                    f"    r{att.get('round')} [{status} | {att.get('provider', '')}/{att.get('model', '')} | {att.get('domain', '')}] "
+                    f"skills=({skills}) what={str(att.get('what', ''))[:SIM_RENDER_WHAT_MAX_CHARS]} | "
+                    f"predicted=({pred}) fixed=({fixed}) missed=({missed}) "
+                    f"score={_safe_int(att.get('passed'), 0)}/{_safe_int(att.get('total'), 0)}"
                 )
-        rendered = "\n".join(lines)
-        if len(rendered) > max_chars:
-            return rendered[: max_chars - 32] + "\n... [SIM truncated to budget]"
-        return rendered
+            problem_blocks.append((latest_round, "\n".join(p_lines)))
+
+        full_body = "\n".join(block for _, block in problem_blocks)
+        full_rendered = f"{header_text}\n{full_body}"
+        if len(full_rendered) <= max_chars:
+            return full_rendered
+
+        # Budget-constrained: keep newest-active problems/attempts first, then display in chronological order.
+        trunc_note = "... [older SIM history omitted to fit budget]"
+        remaining = max(0, max_chars - len(header_text) - len(trunc_note) - 4)
+        selected_rev: list[tuple[int, str]] = []
+        for latest_round, block in sorted(problem_blocks, key=lambda x: x[0], reverse=True):
+            cost = len(block) + 1
+            if cost <= remaining:
+                selected_rev.append((latest_round, block))
+                remaining -= cost
+            elif not selected_rev and remaining > 80:
+                # Fit at least the newest lines of the most recent problem.
+                lines_in_block = block.splitlines()
+                trimmed = [lines_in_block[0]]
+                budget_left = remaining - len(lines_in_block[0]) - 1
+                tail_kept: list[str] = []
+                for ln in reversed(lines_in_block[1:]):
+                    if len(ln) + 1 <= budget_left:
+                        tail_kept.append(ln)
+                        budget_left -= len(ln) + 1
+                tail_kept.reverse()
+                trimmed.extend(tail_kept)
+                selected_rev.append((latest_round, "\n".join(trimmed)))
+                break
+        selected_rev.sort(key=lambda x: x[0])
+        parts = [header_text, trunc_note] + [blk for _, blk in selected_rev]
+        return "\n".join(parts)[:max_chars]
 
     def summary_stats(self) -> dict[str, Any]:
         """Quantitative summary for SIM calibration & transfer reporting (Metric #3)."""

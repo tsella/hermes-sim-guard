@@ -430,7 +430,17 @@ def test_plugin_real_discovery_hooks_and_slash_command(tmp_path, monkeypatch):
         assert "sim_reviewer" in mgr._aux_tasks
         assert "sim_evolver" in mgr._aux_tasks
 
-        # Invoke pre_background_review through the live hook bus -> gets SIM/GUARD prompt augmentation.
+        # Create pre-existing skill BEFORE pre_background_review (matching real lifecycle),
+        # and ensure Hermes's public skill_manage tool is registered for public-API rollback.
+        importlib.import_module("tools.skill_manager_tool")
+        skill_dir = home / "skills" / "deploy-helper"
+        skill_dir.mkdir(parents=True)
+        skill_md = skill_dir / "SKILL.md"
+        original_text = "---\nname: deploy-helper\ndescription: Deploy safely.\n---\n# Deploy\n[iff prod] verify.\n"
+        skill_md.write_text(original_text, encoding="utf-8")
+
+        # Invoke pre_background_review through the live hook bus -> gets SIM/GUARD prompt augmentation
+        # and captures the pre-edit snapshot via Hermes's public tools.skills_tool API.
         results = mgr.invoke_hook(
             "pre_background_review",
             session_id="s1",
@@ -452,21 +462,10 @@ def test_plugin_real_discovery_hooks_and_slash_command(tmp_path, monkeypatch):
         slash_output = mgr._plugin_commands["hermes-sim-stats"]["handler"]("summary")
         assert "5 Core Quantitative Metrics" in slash_output
 
-        # End-to-end augment+gate rejection -> automatic rollback via skill_ledger!
-        from tools import skill_ledger
-
-        skill_dir = home / "skills" / "deploy-helper"
-        skill_dir.mkdir(parents=True)
-        skill_md = skill_dir / "SKILL.md"
-        original_text = "---\nname: deploy-helper\ndescription: Deploy safely.\n---\n# Deploy\n[iff prod] verify.\n"
-        skill_md.write_text(original_text, encoding="utf-8")
-        before_snap = skill_ledger.capture_before(skill_dir)
+        # End-to-end augment+gate rejection -> automatic rollback via public skill_manage tool!
         # Write an over-broad, over-budget edit that deterministic Soft-HURT rejects.
         bad_text = "---\nname: deploy-helper\ndescription: Deploy safely.\n---\n# Deploy\n" + ("Always run extra steps. " * 200)
         skill_md.write_text(bad_text, encoding="utf-8")
-        skill_ledger.record_mutation(
-            action="patch", skill="deploy-helper", before=before_snap, after_root=skill_dir, actor="curator",
-        )
 
         mgr.invoke_hook(
             "post_background_review",
@@ -481,16 +480,644 @@ def test_plugin_real_discovery_hooks_and_slash_command(tmp_path, monkeypatch):
             outcome="ok",
             result_kind="skill",
             actions=["Skill 'deploy-helper' patched"],
-            tool_calls=[],
+            tool_calls=[{
+                "tool": "skill_manage",
+                "action": "edit",
+                "name": "deploy-helper",
+                "success": True,
+                "message": "updated",
+            }],
             skills_touched=["deploy-helper"],
             usage={},
             duration_seconds=1.0,
             error=None,
             skip_reason=None,
         )
-        # Soft-HURT rejected the bloated unconditional edit and rolled SKILL.md back to original_text!
+        # Soft-HURT rejected the bloated unconditional edit and rolled SKILL.md back via skill_manage!
         assert skill_md.read_text(encoding="utf-8") == original_text
         guard_output = mgr._plugin_commands["hermes-sim-stats"]["handler"]("guard")
         assert "Rollbacks: 1" in guard_output
     finally:
         plugins_mod._plugin_manager = orig_mgr
+
+
+def test_storage_locking_concurrency_corrupt_quarantine_and_transient_oserror(tmp_path, monkeypatch):
+    """Verify thread-safe locked writes, corrupt-file quarantine, transient OSError safety,
+    zero-limit tail reads, and epoch-preserving JSONL compaction."""
+    import concurrent.futures
+    import os
+    from storage import append_jsonl_locked, read_jsonl_tail
+
+    sim_path = tmp_path / "sim_memory.json"
+    sim = SimMemoryStore(sim_path)
+
+    # Concurrent multi-threaded writes must never collide on temp files or drop updates.
+    def _worker(i: int) -> str:
+        res = sim.record_attempt(
+            root_cause=f"cause-{i % 4}",
+            what=f"attempt-{i}",
+            skills=["deploy-helper"],
+            predicted=["sem_verification_hygiene"],
+            accepted=True,
+            model="model-x",
+        )
+        return res["problem_id"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(24)))
+    assert len(results) == 24
+    assert sim.summary_stats()["attempt_count"] == 24
+    assert sim.summary_stats()["problem_count"] == 4
+    if os.name != "nt":
+        assert (sim_path.stat().st_mode & 0o777) == 0o600
+
+    # Transient OSError while reading an existing store must NOT wipe durable state.
+    orig_read_bytes = Path.read_bytes
+
+    def _boom_read(self, *args, **kwargs):
+        if self == sim_path:
+            raise OSError("transient read failure")
+        return orig_read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", _boom_read)
+    with pytest.raises(OSError):
+        sim.record_attempt(root_cause="transient", what="should abort", skills=["deploy-helper"])
+    monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+    assert sim.summary_stats()["attempt_count"] == 24
+
+    # Corrupt JSON is quarantined to .corrupt.* rather than silently lost.
+    sim_path.write_text("{corrupt json", encoding="utf-8")
+    sim.record_attempt(root_cause="fresh", what="after quarantine", skills=["deploy-helper"])
+    backups = list(tmp_path.glob("sim_memory.json.corrupt.*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "{corrupt json"
+
+    # Zero-limit reads return [] (never all rows).
+    tel = TelemetryStore(tmp_path / "telemetry.jsonl")
+    tel.append("turn_graded", {"score": 80.0})
+    assert tel.read_events(limit=0) == []
+    rej = RejectionLedger(tmp_path / "rejection_ledger.jsonl")
+    rej.record(round_num=1, skill="s", reason="r", net_gain=-1.0, hurt=1.0, excerpt="x")
+    assert rej.read_recent(limit=0) == []
+
+    # Compaction preserves important epoch events while trimming old high-volume turn events.
+    comp_path = tmp_path / "compacted.jsonl"
+    append_jsonl_locked(
+        comp_path,
+        {"event": "skill_edit_epoch", "round": 1},
+        max_lines=10,
+        keep_lines=5,
+        preserve_predicate=lambda obj: obj.get("event") == "skill_edit_epoch",
+        max_preserved=5,
+    )
+    for i in range(15):
+        append_jsonl_locked(
+            comp_path,
+            {"event": "turn_graded", "idx": i},
+            max_lines=10,
+            keep_lines=5,
+            preserve_predicate=lambda obj: obj.get("event") == "skill_edit_epoch",
+            max_preserved=5,
+        )
+    all_kept = read_jsonl_tail(comp_path, limit=None)
+    assert any(r.get("event") == "skill_edit_epoch" and r.get("round") == 1 for r in all_kept)
+    assert len(all_kept) <= 10
+
+
+def test_reporter_slash_security_and_format_defaults(tmp_path, capsys):
+    """Slash command blocks --data-dir, blocks --export traversal/symlinks/store-files,
+    avoids stderr spam, supports --window=N, defaults report to md, and honors section JSON."""
+    from reporter import main as reporter_main, run_report_command
+
+    tel = TelemetryStore(tmp_path / "telemetry.jsonl")
+    tel.append("turn_graded", {"score": 90.0, "strict_score": 90.0, "skills_loaded": ["s1"]})
+    rej = RejectionLedger(tmp_path / "rejection_ledger.jsonl")
+    rej.record(round_num=1, skill="s1", reason="hurt", net_gain=-2.0, hurt=3.0, excerpt="bad | edit\nline2")
+
+    # --data-dir forbidden in slash command
+    out_dd = handle_slash_command(f"summary --data-dir {tmp_path.parent}", default_data_dir=tmp_path)
+    assert "--data-dir is only permitted" in out_dd
+
+    # Path traversal and outside-dir --export blocked
+    outside = tmp_path.parent / "escaped-report.md"
+    out_trav = handle_slash_command("report --export ../escaped-report.md", default_data_dir=tmp_path)
+    assert "Export rejected" in out_trav
+    assert not outside.exists()
+
+    out_abs = handle_slash_command(f"report --export {outside}", default_data_dir=tmp_path)
+    assert "Export rejected" in out_abs
+    assert not outside.exists()
+
+    # Overwriting internal store file blocked
+    out_store = handle_slash_command("report --export sim_memory.json", default_data_dir=tmp_path)
+    assert "Export rejected" in out_store
+
+    # Symlink escape blocked
+    sym = tmp_path / "link.md"
+    sym.symlink_to(outside)
+    out_sym = handle_slash_command("report --export link.md", default_data_dir=tmp_path)
+    assert "Export rejected" in out_sym
+    assert not outside.exists()
+
+    # Relative path inside default_data_dir succeeds and escapes Markdown table pipes/newlines
+    out_ok = handle_slash_command("report --window=5 --export reports/out.md", default_data_dir=tmp_path)
+    exported = tmp_path / "reports" / "out.md"
+    assert exported.is_file()
+    assert "Report written to" in out_ok
+    md_text = exported.read_text(encoding="utf-8")
+    assert "W = 5" in md_text
+    assert r"bad \| edit line2" in md_text
+
+    # Invalid slash arguments must not pollute sys.stderr
+    capsys.readouterr()
+    err_out = handle_slash_command("summary --not-a-real-flag", default_data_dir=tmp_path)
+    assert "Invalid arguments" in err_out
+    assert capsys.readouterr().err == ""
+
+    # Section-aware JSON & report --format text override
+    guard_json = json.loads(handle_slash_command("guard --format json", default_data_dir=tmp_path))
+    assert "guard" in guard_json and "recent_rejections" in guard_json
+    sim_json = json.loads(handle_slash_command("sim --format json", default_data_dir=tmp_path))
+    assert "sim_stats" in sim_json and "sim" in sim_json
+    txt_report = run_report_command(["report", "--format", "text"], default_data_dir=tmp_path)
+    assert "5 Core Quantitative Metrics" in txt_report
+
+    # Standalone CLI main() works with None defaults for --window and --format
+    rc = reporter_main(["report", "--data-dir", str(tmp_path)])
+    assert rc == 0
+    assert "# Hermes SIM + GUARD Self-Improvement Report" in capsys.readouterr().out
+
+
+def test_secret_redaction_read_tool_false_positives_and_consecutive_failures(tmp_path):
+    """Secrets are redacted before LLM calls and persistence; read_file content never false-positives
+    as a tool error; non-consecutive TDD failures don't trigger blocking_error."""
+    from guard_checklist import summarize_tool_event
+
+    secret_token = "sk-live-SUPERSECRETTOKEN1234567890"
+    secret_url = "https://alice:hunter2pass@example.com/api?api_key=mysecretkey123"
+
+    # Read tool containing error-like code text must NOT be marked as an error.
+    ev_read = summarize_tool_event(
+        "read_file",
+        f'def f(): return {{"error": "example", "token": "{secret_token}"}}\nTraceback (most recent call last):',
+    )
+    assert ev_read["error"] is False
+    assert secret_token not in ev_read["result_preview"]
+
+    # Explicit status="error" or JSON {"success": false} IS marked as error.
+    assert summarize_tool_event("terminal", "all fine", status="error")["error"] is True
+    assert summarize_tool_event("terminal", '{"success": false, "error": "boom"}')["error"] is True
+
+    # Non-consecutive failures (fail, ok, fail, ok, fail, ok) must NOT set blocking_error.
+    tdd_trace = [
+        {"tool_name": "terminal", "error": True},
+        {"tool_name": "terminal", "error": False},
+        {"tool_name": "terminal", "error": True},
+        {"tool_name": "terminal", "error": False},
+        {"tool_name": "terminal", "error": True},
+        {"tool_name": "terminal", "error": False},
+    ]
+    g_tdd = grade_turn(
+        user_message="fix test",
+        assistant_response="fixed",
+        tool_trace=tdd_trace,
+        skills_loaded=[],
+        enable_llm=False,
+    )
+    assert g_tdd.blocking_error is False
+
+    # 3 consecutive failures DO set blocking_error.
+    loop_trace = [
+        {"tool_name": "terminal", "error": True},
+        {"tool_name": "terminal", "error": True},
+        {"tool_name": "terminal", "error": True},
+    ]
+    g_loop = grade_turn(
+        user_message="fix test",
+        assistant_response="gave up",
+        tool_trace=loop_trace,
+        skills_loaded=[],
+        enable_llm=False,
+    )
+    assert g_loop.blocking_error is True
+    assert g_loop.strict_score == 0.0
+
+    # LLM inputs & persisted verdicts must never contain raw secrets or credentialed URLs.
+    seen_inputs: list[str] = []
+
+    class _SpyLlm:
+        def complete_structured(self, *, input, purpose="", **_kw):
+            seen_inputs.append(input[0]["text"])
+            if purpose == "guard_pre_execution_checklist":
+                return SimpleNamespace(parsed={
+                    "criteria": [
+                        {"id": "req_1", "desc": "Ensure JSON format is valid"},
+                        {"id": "req_2", "desc": "Verify test exit codes"},
+                    ]
+                })
+            return SimpleNamespace(parsed={
+                "verdicts": [
+                    {"id": "sem_requested_format", "passed": True, "why": f"checked {secret_token}"},
+                    {"id": "sem_verification_hygiene", "passed": True, "why": f"url {secret_url}"},
+                ]
+            })
+
+    grade = grade_turn(
+        user_message=f"Call {secret_url} with {secret_token}",
+        assistant_response=f"Done using {secret_token}",
+        tool_trace=[ev_read],
+        skills_loaded=[],
+        llm=_SpyLlm(),
+        enable_llm=True,
+    )
+    assert grade.used_llm_reviewer is True
+    assert all(secret_token not in s and "hunter2pass" not in s and "mysecretkey123" not in s for s in seen_inputs)
+    # Positional req_1/req_2 were canonicalized to semantic IDs and secrets in verdicts were redacted.
+    sem_ids = {v.id for v in grade.verdicts if v.layer == "semantic"}
+    assert "req_1" not in sem_ids and "req_2" not in sem_ids
+    assert "sem_requested_format" in sem_ids and "sem_verification_hygiene" in sem_ids
+    for v in grade.verdicts:
+        assert secret_token not in v.why
+        assert "hunter2pass" not in v.why
+
+    # RejectionLedger scrubs task/session IDs and secrets BEFORE fingerprinting -> deduplicates!
+    ledger = RejectionLedger(tmp_path / "rej.jsonl")
+    first = ledger.record(
+        round_num=1,
+        skill="s1",
+        reason="hurt",
+        net_gain=-1.0,
+        hurt=2.0,
+        excerpt=f"failed in sess_abc123 using {secret_token}",
+    )
+    second = ledger.record(
+        round_num=2,
+        skill="s1",
+        reason="hurt",
+        net_gain=-1.0,
+        hurt=2.0,
+        excerpt=f"failed in sess_xyz999 using {secret_token}",
+    )
+    assert first is True and second is False
+    saved = ledger.read_recent(limit=5)
+    assert len(saved) == 1
+    assert secret_token not in saved[0]["excerpt"]
+
+
+def test_config_sanitization_soft_hurt_fail_closed_and_fallback_calibration():
+    """Config rejects bool/NaN/Inf; Soft-HURT fails closed on NaN; deterministic fallback
+    ignores frontmatter 'Use when' and still promotes valid scoped edits at 100.0 baseline."""
+    bad_cfg = {
+        "pool_size": True,
+        "beta_hurt": float("nan"),
+        "gamma_help": float("inf"),
+        "mu_min": True,
+        "attribution_window": float("inf"),
+    }
+    ctx = SimpleNamespace(get_config=lambda k, d=None: bad_cfg.get(k, d))
+    cfg = SimGuardConfig.from_ctx(ctx)
+    assert cfg.pool_size == 2
+    assert cfg.beta_hurt > cfg.gamma_help
+    assert cfg.mu_min == 2.5
+    assert cfg.attribution_window == 20
+
+    # Fail-closed Soft-HURT on NaN
+    nan_gate = check_soft_hurt_gate(
+        net_gain=float("nan"), hurt_penalty=0.0, helped_count=1, hurt_count=0, h_max=1, mu_min=2.5,
+    )
+    assert nan_gate.promoted is False
+    assert nan_gate.reason == "non_finite_metric"
+
+    # Deterministic fallback: frontmatter "Use when" does NOT rubber-stamp unguarded body;
+    # valid [iff] edit still promotes even when recent turns all scored 100.0!
+    incumbent = "---\nname: s1\ndescription: Use when deploying.\n---\n# Body\nOld rule.\n"
+    unguarded = "---\nname: s1\ndescription: Use when deploying.\n---\n# Body\nAlways run extra checks.\n"
+    scoped_ok = "---\nname: s1\ndescription: Use when deploying.\n---\n# Body\n[iff prod] verify db.\n"
+    inc_s, cands = critic_score_candidates(
+        llm=None,
+        skill_name="s1",
+        incumbent_content=incumbent,
+        candidate_contents=[unguarded, scoped_ok],
+        episodes=[{"score": 100.0, "strict_score": 100.0}],
+        cfg=SimGuardConfig(enable_llm_review=False),
+    )
+    m_bad = evaluate_candidate_metrics(incumbent_scores=inc_s, candidate_scores=cands[0], delta_noise=2.0, beta_hurt=3.5, gamma_help=1.5)
+    m_good = evaluate_candidate_metrics(incumbent_scores=inc_s, candidate_scores=cands[1], delta_noise=2.0, beta_hurt=3.5, gamma_help=1.5)
+    assert check_soft_hurt_gate(
+        net_gain=m_bad["net_gain"], hurt_penalty=m_bad["hurt_penalty"],
+        helped_count=len(m_bad["helped"]), hurt_count=len(m_bad["hurt"]), h_max=1, mu_min=2.5,
+    ).promoted is False
+    assert check_soft_hurt_gate(
+        net_gain=m_good["net_gain"], hurt_penalty=m_good["hurt_penalty"],
+        helped_count=len(m_good["helped"]), hurt_count=len(m_good["hurt"]), h_max=1, mu_min=2.5,
+    ).promoted is True
+
+
+def test_sim_memory_scoping_and_newest_first_render(tmp_path):
+    """Empty skills_loaded must not backfill skill-scoped attempts; render_for_prompt preserves newest rounds."""
+    sim = SimMemoryStore(tmp_path / "sim_memory.json")
+    sim.record_attempt(
+        root_cause="skill bug",
+        what="add guard",
+        skills=["deploy-helper"],
+        predicted=["sem_verification_hygiene"],
+        accepted=True,
+    )
+    # Turn with NO skills loaded must NOT backfill deploy-helper's attempt.
+    assert sim.backfill_outcomes(
+        skills_loaded=[],
+        passed_criteria=["sem_verification_hygiene", "exec_clean_completion"],
+        failed_criteria=[],
+    ) == 0
+
+    # Turn WITH deploy-helper backfills strictly matched predicted count (1/1, not 2/2).
+    assert sim.backfill_outcomes(
+        skills_loaded=["deploy-helper"],
+        passed_criteria=["sem_verification_hygiene", "exec_clean_completion"],
+        failed_criteria=[],
+    ) == 1
+    att = sim.load()["problems"][0]["attempts"][-1]
+    assert att["passed"] == 1 and att["total"] == 1
+
+    # Tight budget render must retain the NEWEST round, not truncate it away!
+    for i in range(12):
+        sim.record_attempt(
+            root_cause=f"problem-{i}",
+            what=f"change-marker-{i} " + ("x" * 120),
+            skills=["deploy-helper"],
+            accepted=True,
+        )
+    rendered = sim.render_for_prompt(max_chars=1400)
+    assert "problem-11" in rendered
+    assert "older SIM history omitted" in rendered
+
+
+def test_runtime_profile_isolation_fork_filtering_and_staged_override(tmp_path, monkeypatch):
+    """Profiles sharing SimGuardRuntime stay isolated; detached forks don't pollute live turns;
+    staged/failed skill_manage edits in override mode do not record phantom promotions."""
+    dir_a = tmp_path / "profile_a"
+    dir_b = tmp_path / "profile_b"
+    active_dir = [dir_a]
+    fork_flag = [""]
+
+    class _Ctx:
+        @property
+        def state(self):
+            return SimpleNamespace(data_dir=active_dir[0])
+
+        def get_config(self, key, default=None):
+            if key == "enable_llm_review":
+                return False
+            return default
+
+        def fork_origin(self):
+            return fork_flag[0]
+
+        def in_delegated_child(self):
+            return False
+
+        llm = None
+
+    rt = SimGuardRuntime(_Ctx())
+    # Profile A starts turn s1
+    rt.on_pre_llm_call(session_id="s1", user_message="task A", model="mA")
+    rt.on_post_tool_call(session_id="s1", tool_name="terminal", result="ok", status="ok")
+    # Background review fork fires post_tool_call with SAME session_id -> must be ignored!
+    fork_flag[0] = "background_review"
+    rt.on_post_tool_call(session_id="s1", tool_name="skill_manage", result='{"success": false}', status="error")
+    rt.on_post_api_request(session_id="s1", usage={"input_tokens": 99999, "output_tokens": 99999})
+    fork_flag[0] = ""
+
+    # Profile B starts turn with SAME session_id="s1" -> must not clobber Profile A!
+    active_dir[0] = dir_b
+    rt.on_pre_llm_call(session_id="s1", user_message="task B", model="mB")
+    rt.on_post_llm_call(session_id="s1", assistant_response="done B")
+
+    # Finish Profile A -> still has its 1 clean tool call and zero fork tokens!
+    active_dir[0] = dir_a
+    rt.on_post_llm_call(session_id="s1", assistant_response="done A")
+
+    ev_a = TelemetryStore(dir_a / "telemetry.jsonl").read_events(event_type="turn_graded")
+    ev_b = TelemetryStore(dir_b / "telemetry.jsonl").read_events(event_type="turn_graded")
+    assert len(ev_a) == 1 and ev_a[0]["tool_iterations"] == 1 and ev_a[0]["total_tokens"] is None
+    assert len(ev_b) == 1 and ev_b[0]["tool_iterations"] == 0
+
+    # Staged skill_manage edit in override mode must record promoted=False and NO skill_edit_epoch!
+    import runtime as rt_mod
+
+    monkeypatch.setattr(rt_mod, "_read_skill_text", lambda _name: "---\nname: s1\n---\n# Old\n")
+    monkeypatch.setattr(
+        rt_mod,
+        "run_override_evolution_round",
+        lambda **_kw: {
+            "promoted": True,
+            "repaired": False,
+            "reason": "soft_hurt_passed",
+            "gate": SimpleNamespace(
+                promoted=True, repaired=False, reason="soft_hurt_passed",
+                net_gain=10.0, hurt_penalty=0.0, helped_count=1, hurt_count=0,
+            ),
+            "winner": SimpleNamespace(root_cause="rc", problem_id="", what="edit", predicted=()),
+            "final_content": "---\nname: s1\n---\n# New\n[iff prod] ok\n",
+            "final_what": "edit",
+        },
+    )
+    staged_ctx = SimpleNamespace(
+        state=SimpleNamespace(data_dir=tmp_path / "override_staged"),
+        get_config=lambda k, d=None: "override" if k == "mode" else d,
+        llm=None,
+        dispatch_tool=lambda _name, _args: json.dumps({"success": True, "staged": True}),
+    )
+    rt_staged = SimGuardRuntime(staged_ctx)
+    rt_staged._run_override_skill_pass(
+        session_id="s-ov",
+        skills=["s1"],
+        model="m",
+        provider="p",
+        sim_block="",
+        regret_block="",
+        episodes=[],
+        cfg=SimGuardConfig(mode="override"),
+    )
+    ov_tel = TelemetryStore(tmp_path / "override_staged" / "telemetry.jsonl")
+    gates = ov_tel.read_events(event_type="gate_decision")
+    epochs = ov_tel.read_events(event_type="skill_edit_epoch")
+    assert len(gates) == 1 and gates[0]["promoted"] is False and gates[0]["reason"] == "edit_staged_for_approval"
+    assert epochs == []
+
+
+def test_telemetry_paired_epochs_and_regret_rejected_baseline():
+    """Unpaired epochs don't bias Pre/Post deltas; hurt/0 reports None; regret rejected_turns stays pure."""
+    events = [
+        {"event": "turn_graded", "skills_loaded": ["s1"], "score": 50.0, "strict_score": 25.0, "model": "m1"},
+        {"event": "skill_edit_epoch", "round": 1, "skills": ["s1"], "skill_chars": 1000},
+        {"event": "turn_graded", "skills_loaded": ["s1"], "score": 90.0, "strict_score": 90.0, "model": "m2"},
+        # Second epoch has pre_n=1, post_n=0 (unpaired) -> must NOT dilute aggregate Pre mean!
+        {"event": "skill_edit_epoch", "round": 2, "skills": ["s1"], "skill_chars": 1100},
+        {"event": "gate_decision", "skill": "s1", "promoted": False, "rolled_back": True, "hurt_count": 2, "helped_count": 0},
+    ]
+    attr = compute_rolling_attribution(events, window=10)
+    m1 = attr["metrics"]["1_checklist_obedience"]
+    m2 = attr["metrics"]["2_directional_regret_gate"]
+    assert m1["pre_score"] == 50.0 and m1["post_score"] == 90.0 and m1["delta_score"] == 40.0
+    assert m2["hurt_to_help_ratio"] is None
+
+    # Regret bundle with rejected_turns does not fall through to previous_turns and tolerates None hurt.
+    bundle = build_regret_bundle(
+        current_turns=[{"score": 100.0, "strict_score": 100.0, "verdicts": [
+            {"id": "c_shared", "desc": "shared", "passed": True},
+            {"id": "c_only_prev", "desc": "only prev", "passed": False},
+        ]}],
+        previous_turns=[{"score": 100.0, "strict_score": 100.0, "verdicts": [
+            {"id": "c_only_prev", "desc": "only prev", "passed": True},
+        ]}],
+        rejected_turns=[{"score": 0.0, "strict_score": 0.0, "verdicts": [
+            {"id": "c_shared", "desc": "shared", "passed": False},
+        ]}],
+    )
+    assert [r.criterion_id for r in bundle.regressed] == ["c_shared"]
+    assert [r.criterion_id for r in bundle.unsolved_gap] == ["c_only_prev"]
+    block = bundle.to_prompt_block(rejection_entries=[{"round": 1, "skill": "s1", "hurt": None, "net_gain": None}])
+    assert "hurt=0.00 gain=0.00" in block
+
+
+def test_audit_pass1_regressions(tmp_path):
+    """Regression suite covering all P1 & P2 findings from post-fix adversarial audit pass 1."""
+    import os
+    from guard_checklist import summarize_tool_event
+    from reporter import run_report_command
+    from runtime import _classify_skill_tool_calls, _extract_user_text
+    from storage import _APPEND_COUNTS, append_jsonl_locked, read_jsonl_tail
+
+    # P1-1: Real Hermes flat post_background_review tool_calls schema + ignoring success=False
+    kinds = _classify_skill_tool_calls([
+        {"tool": "skill_manage", "action": "write_file", "name": "alpha", "success": True, "message": "ok"},
+        {"tool": "skill_manage", "action": "create", "name": "beta", "success": True, "message": "ok"},
+        {"tool": "skill_manage", "action": "edit", "name": "gamma", "success": False, "message": "err"},
+    ])
+    assert kinds == {"alpha": {"supporting_file"}, "beta": {"create"}}
+
+    # P1-2: CLI --export does NOT chmod existing user parent directory permissions
+    export_dir = tmp_path / "shared_dir"
+    export_dir.mkdir(mode=0o755)
+    if os.name != "nt":
+        os.chmod(export_dir, 0o755)
+        before_mode = export_dir.stat().st_mode & 0o777
+        out = run_report_command(
+            ["report", "--export", str(export_dir / "out.md")],
+            default_data_dir=tmp_path / "data",
+            restrict_export_to_data_dir=False,
+        )
+        assert "Report written to" in out
+        assert (export_dir.stat().st_mode & 0o777) == before_mode
+
+    # P1-3: Case-insensitive reserved store filename blocking & resolved symlink check
+    data_dir = tmp_path / "case_data"
+    data_dir.mkdir()
+    assert "Export rejected" in handle_slash_command("report --export SIM_MEMORY.JSON", default_data_dir=data_dir)
+    assert "Export rejected" in handle_slash_command("report --export TELEMETRY.JSONL", default_data_dir=data_dir)
+    outside = tmp_path / "outside.md"
+    (data_dir / "sym.md").symlink_to(outside)
+    assert "Export rejected" in handle_slash_command("report --export missing/../sym.md", default_data_dir=data_dir)
+
+    # P1-4: Invalid UTF-8 bytes in JSON/JSONL are quarantined/skipped without crashing
+    bad_json_path = tmp_path / "bad_utf8.json"
+    bad_json_path.write_bytes(b"\xff\xfe\x00invalid")
+    sim_bad = SimMemoryStore(bad_json_path)
+    rec = sim_bad.record_attempt(root_cause="recovered", what="clean", skills=["s1"])
+    assert rec["problem_id"] == "P1"
+    assert len(list(tmp_path.glob("bad_utf8.json.corrupt.*"))) == 1
+
+    bad_jsonl = tmp_path / "bad_utf8.jsonl"
+    bad_jsonl.write_bytes(b'{"event":"turn_graded","score":80.0}\n\xff\xfeinvalid\n{"event":"turn_graded","score":90.0}\n')
+    tel_bad = TelemetryStore(bad_jsonl)
+    rows = tel_bad.read_events()
+    assert len(rows) == 2 and [r["score"] for r in rows] == [80.0, 90.0]
+
+    # P2-1: Credential straddling the 240-char preview boundary is redacted BEFORE clipping
+    boundary_text = ("a" * 215) + "https://alice:SuperSecretPass@db.internal/prod"
+    ev = summarize_tool_event("terminal", boundary_text)
+    assert "SuperSecret" not in ev["result_preview"]
+    assert "alice:" not in ev["result_preview"]
+
+    # P2-3: One-shot process compaction triggers on count == 1 when file size exceeds byte floor
+    oneshot = tmp_path / "oneshot.jsonl"
+    with oneshot.open("w", encoding="utf-8") as fh:
+        for i in range(60):
+            fh.write(json.dumps({"event": "turn_graded", "idx": i, "pad": "x" * 200}) + "\n")
+    _APPEND_COUNTS.clear()
+    append_jsonl_locked(oneshot, {"event": "turn_graded", "idx": 60, "pad": "x" * 200}, max_lines=40, keep_lines=20)
+    assert len(read_jsonl_tail(oneshot, limit=None)) == 20
+
+    # P2-4: backfill_outcomes does not double-count already-resolved criteria across turns
+    sim_bf = SimMemoryStore(tmp_path / "sim_bf.json")
+    sim_bf.record_attempt(
+        root_cause="two preds", what="fix", skills=["s1"], predicted=["c1", "c2"], accepted=True,
+    )
+    assert sim_bf.backfill_outcomes(skills_loaded=["s1"], passed_criteria=["c1"], failed_criteria=["c2"]) == 1
+    assert sim_bf.backfill_outcomes(skills_loaded=["s1"], passed_criteria=["c1", "c2"], failed_criteria=[]) == 1
+    att = sim_bf.load()["problems"][0]["attempts"][-1]
+    assert att["passed"] == 2 and att["total"] == 2
+
+    # P2-5: Multimodal user_message extracts text only; failed skill_view does not pollute skills_loaded
+    mm_text = _extract_user_text([
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANS"}},
+        {"type": "text", "text": "Fix the button"},
+    ])
+    assert mm_text == "Fix the button"
+
+    fake_ctx = SimpleNamespace(
+        state=SimpleNamespace(data_dir=tmp_path / "mm_rt"),
+        get_config=lambda k, d=None: False if k == "enable_llm_review" else d,
+        llm=None,
+    )
+    rt = SimGuardRuntime(fake_ctx)
+    rt.on_pre_llm_call(session_id="s-mm", user_message=[{"type": "text", "text": "hi"}])
+    rt.on_post_tool_call(
+        session_id="s-mm",
+        tool_name="skill_view",
+        args={"name": "missing-skill"},
+        result='{"success": false, "error": "not found"}',
+        status="error",
+    )
+    rt.on_post_llm_call(session_id="s-mm", assistant_response="ok")
+    mm_events = TelemetryStore(tmp_path / "mm_rt" / "telemetry.jsonl").read_events(event_type="turn_graded")
+    assert len(mm_events) == 1 and mm_events[0]["skills_loaded"] == []
+
+
+def test_audit_pass2_regressions(tmp_path, monkeypatch):
+    """Regression suite covering all 3 P2 edge cases from adversarial audit pass 2."""
+    from guard_checklist import summarize_tool_event
+    from runtime import _snapshot_local_skills
+
+    # P2-1: timeout / blocked / cancelled tool statuses fail closed as errors
+    for bad_status in ("timeout", "blocked", "cancelled", "error"):
+        ev = summarize_tool_event("terminal", "some output", status=bad_status)
+        assert ev["error"] is True, f"expected error=True for status={bad_status}"
+    for ok_status in ("ok", "success"):
+        assert summarize_tool_event("terminal", "some output", status=ok_status)["error"] is False
+
+    # P2-2: Non-UTF-8 SKILL.md does not abort snapshotting of remaining skills
+    skills_root = tmp_path / "skills"
+    (skills_root / "aaa-bad").mkdir(parents=True)
+    (skills_root / "aaa-bad" / "SKILL.md").write_bytes(b"\xff\xfeinvalid")
+    (skills_root / "zzz-good").mkdir(parents=True)
+    (skills_root / "zzz-good" / "SKILL.md").write_text("---\nname: zzz-good\n---\n# Good\n", encoding="utf-8")
+    import tools.skills_tool as skills_tool_mod
+
+    monkeypatch.setattr(skills_tool_mod, "skill_search_dirs", lambda: ([skills_root], skills_root))
+    snaps = _snapshot_local_skills([])
+    assert "zzz-good" in snaps and "# Good" in snaps["zzz-good"]
+
+    # P2-3: Lone UTF-16 surrogates in user_message/tool/response never crash hashing or persistence
+    fake_ctx = SimpleNamespace(
+        state=SimpleNamespace(data_dir=tmp_path / "surrogate_rt"),
+        get_config=lambda k, d=None: False if k == "enable_llm_review" else d,
+        llm=None,
+    )
+    rt = SimGuardRuntime(fake_ctx)
+    rt.on_pre_llm_call(session_id="s-surr", user_message="check \ud800 bad surrogate")
+    rt.on_post_tool_call(session_id="s-surr", tool_name="terminal", result="out \udfff", status="ok")
+    rt.on_post_llm_call(session_id="s-surr", assistant_response="done \ud83d")
+    events = TelemetryStore(tmp_path / "surrogate_rt" / "telemetry.jsonl").read_events(event_type="turn_graded")
+    assert len(events) == 1
