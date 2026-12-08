@@ -1121,3 +1121,105 @@ def test_audit_pass2_regressions(tmp_path, monkeypatch):
     rt.on_post_llm_call(session_id="s-surr", assistant_response="done \ud83d")
     events = TelemetryStore(tmp_path / "surrogate_rt" / "telemetry.jsonl").read_events(event_type="turn_graded")
     assert len(events) == 1
+
+
+def test_sim_history_enabled_ablation_flag(tmp_path, monkeypatch):
+    """sim_history_enabled=False omits SIM experiment history across augment+gate, override,
+    and curator prompts (byte-for-byte parity with an empty SIM store) while tagging telemetry."""
+    populated_dir = tmp_path / "populated"
+    empty_dir = tmp_path / "empty"
+
+    # Seed populated_dir with prior SIM history; leave empty_dir with zero SIM entries.
+    SimMemoryStore(populated_dir / "sim_memory.json").record_attempt(
+        root_cause="over-broad trigger on staging deploy",
+        what="narrowed to [iff prod]",
+        skills=["deploy-helper"],
+        predicted=["sem_skill_fidelity"],
+        fixed=["sem_skill_fidelity"],
+        accepted=True,
+        model="claude-sonnet-4-6",
+        provider="anthropic",
+    )
+
+    def _make_rt(data_dir: Path, *, sim_history_enabled: bool, mode: str = "augment+gate"):
+        cfg_map = {
+            "mode": mode,
+            "enable_llm_review": False,
+            "sim_history_enabled": sim_history_enabled,
+        }
+        ctx = SimpleNamespace(
+            state=SimpleNamespace(data_dir=data_dir),
+            get_config=lambda k, d=None: cfg_map.get(k, d),
+            llm=None,
+            dispatch_tool=lambda _name, _args: json.dumps({"success": True}),
+        )
+        return SimGuardRuntime(ctx)
+
+    # Config parsing accepts bool and string values, defaulting to True.
+    assert SimGuardConfig.from_ctx(SimpleNamespace(get_config=lambda _k, d=None: d)).sim_history_enabled is True
+    assert SimGuardConfig.from_ctx(
+        SimpleNamespace(get_config=lambda k, d=None: "false" if k == "sim_history_enabled" else d)
+    ).sim_history_enabled is False
+
+    # augment+gate pre_background_review: history ON injects SIM; history OFF matches empty SIM store exactly.
+    rt_on = _make_rt(populated_dir, sim_history_enabled=True)
+    rt_off = _make_rt(populated_dir, sim_history_enabled=False)
+    rt_empty = _make_rt(empty_dir, sim_history_enabled=True)
+
+    res_on = rt_on.on_pre_background_review(
+        session_id="s-on", review_skills=True, model="claude-sonnet-4-6", provider="anthropic", skills_loaded=["deploy-helper"],
+    )
+    res_off = rt_off.on_pre_background_review(
+        session_id="s-off", review_skills=True, model="claude-sonnet-4-6", provider="anthropic", skills_loaded=["deploy-helper"],
+    )
+    res_empty = rt_empty.on_pre_background_review(
+        session_id="s-empty", review_skills=True, model="claude-sonnet-4-6", provider="anthropic", skills_loaded=["deploy-helper"],
+    )
+
+    assert "SELF-IMPROVEMENT MEMORY" in res_on["append_prompt"]
+    assert "SELF-IMPROVEMENT MEMORY" not in res_off["append_prompt"]
+    assert "GUARD REGRET & CONTRAST BUNDLE" in res_off["append_prompt"]
+    assert res_off["append_prompt"] == res_empty["append_prompt"]
+
+    # pre_curator_run: history OFF also omits SIM while keeping GUARD curator invariants.
+    cur_on = rt_on.on_pre_curator_run(consolidate=True, candidates=["deploy-helper"])
+    cur_off = rt_off.on_pre_curator_run(consolidate=True, candidates=["deploy-helper"])
+    assert "SELF-IMPROVEMENT MEMORY" in cur_on["append_prompt"]
+    assert "SELF-IMPROVEMENT MEMORY" not in cur_off["append_prompt"]
+    assert "GUARD REGRET & CONTRAST BUNDLE" in cur_off["append_prompt"]
+
+    # override mode: history OFF passes empty sim_prompt_block and tags gate_decision + skill_edit_epoch.
+    import runtime as rt_mod
+
+    seen_sim_blocks: list[str] = []
+    monkeypatch.setattr(rt_mod, "_read_skill_text", lambda _name: "---\nname: deploy-helper\n---\n# Old\n")
+
+    def _fake_override(**kw):
+        seen_sim_blocks.append(kw["sim_prompt_block"])
+        return {
+            "promoted": True,
+            "repaired": False,
+            "reason": "soft_hurt_passed",
+            "gate": SimpleNamespace(
+                promoted=True, repaired=False, reason="soft_hurt_passed",
+                net_gain=8.0, hurt_penalty=0.0, helped_count=1, hurt_count=0,
+            ),
+            "winner": SimpleNamespace(root_cause="rc", problem_id="", what="edit", predicted=()),
+            "final_content": "---\nname: deploy-helper\n---\n# New\n[iff prod] verify\n",
+            "final_what": "edit",
+        }
+
+    monkeypatch.setattr(rt_mod, "run_override_evolution_round", _fake_override)
+    rt_ov_off = _make_rt(populated_dir, sim_history_enabled=False, mode="override")
+    res_ov = rt_ov_off.on_pre_background_review(
+        session_id="s-ov-off", review_skills=True, review_memory=False,
+        model="claude-sonnet-4-6", provider="anthropic", skills_loaded=["deploy-helper"],
+    )
+    assert res_ov == {"action": "skip", "reason": "hermes-sim-guard override mode"}
+    assert seen_sim_blocks == [""]
+
+    tel = TelemetryStore(populated_dir / "telemetry.jsonl")
+    gates = tel.read_events(event_type="gate_decision")
+    epochs = tel.read_events(event_type="skill_edit_epoch")
+    assert len(gates) == 1 and gates[0]["sim_history_enabled"] is False
+    assert len(epochs) == 1 and epochs[0]["sim_history_enabled"] is False

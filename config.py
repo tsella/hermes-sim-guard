@@ -26,6 +26,7 @@ try:
         DEFAULT_PLAYBOOK_MAX_CHARS,
         DEFAULT_POOL_SIZE,
         DEFAULT_REJECTION_LEDGER_WINDOW,
+        DEFAULT_SIM_HISTORY_ENABLED,
         MAX_ATTRIBUTION_WINDOW,
         MAX_BETA_HURT,
         MAX_CHECKLIST_MIN_TOOL_CALLS,
@@ -71,6 +72,7 @@ except ImportError:
         DEFAULT_PLAYBOOK_MAX_CHARS,
         DEFAULT_POOL_SIZE,
         DEFAULT_REJECTION_LEDGER_WINDOW,
+        DEFAULT_SIM_HISTORY_ENABLED,
         MAX_ATTRIBUTION_WINDOW,
         MAX_BETA_HURT,
         MAX_CHECKLIST_MIN_TOOL_CALLS,
@@ -164,6 +166,7 @@ class SimGuardConfig:
     attribution_window: int = DEFAULT_ATTRIBUTION_WINDOW
     enable_llm_review: bool = DEFAULT_ENABLE_LLM_REVIEW
     auto_rollback: bool = DEFAULT_AUTO_ROLLBACK
+    sim_history_enabled: bool = DEFAULT_SIM_HISTORY_ENABLED
     checklist_min_tool_calls: int = DEFAULT_CHECKLIST_MIN_TOOL_CALLS
 
     @classmethod
@@ -249,6 +252,10 @@ class SimGuardConfig:
             auto_rollback=_as_bool(
                 ctx.get_config("auto_rollback", DEFAULT_AUTO_ROLLBACK),
                 DEFAULT_AUTO_ROLLBACK,
+            ),
+            sim_history_enabled=_as_bool(
+                ctx.get_config("sim_history_enabled", DEFAULT_SIM_HISTORY_ENABLED),
+                DEFAULT_SIM_HISTORY_ENABLED,
             ),
             checklist_min_tool_calls=_as_int(
                 ctx.get_config("checklist_min_tool_calls", DEFAULT_CHECKLIST_MIN_TOOL_CALLS),

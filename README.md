@@ -135,6 +135,7 @@ plugins:
         playbook_max_chars: 2600    # GUARD skill body budget B_W
         enable_llm_review: true     # Layer-2 self-review & critic via sim_reviewer
         auto_rollback: true         # auto-rollback Soft-HURT rejections via skill_manage
+        sim_history_enabled: true   # inject SIM experiment history (set false for history-off A/B ablations)
 
 # Optional: route self-review & evolution to a fast/cheap auxiliary model
 # (defaults to inheriting auxiliary.background_review)
@@ -201,6 +202,7 @@ Hermes SIM + GUARD Telemetry (rolling window W=20, events=84)
 | `attribution_window` | `20` | Default rolling Pre/Post attribution window $W$ |
 | `enable_llm_review` | `true` | Enable LLM checklist & Layer-2 review (`false` uses deterministic Layer-1 only) |
 | `auto_rollback` | `true` | Automatically roll back Soft-HURT rejected edits via `skill_manage` |
+| `sim_history_enabled` | `true` | Inject SIM root-cause experiment history into background review, override distillation, and curator prompts (`false` runs a clean history-off ablation while keeping GUARD regret & Soft-HURT checks identical) |
 | `checklist_min_tool_calls` | `1` | Minimum tool calls (or loaded skill) to trigger LLM checklist grading |
 
 ---

@@ -676,10 +676,14 @@ class SimGuardRuntime:
             delta_con=cfg.delta_contrast,
         )
         rejections = rejection_ledger.read_recent(limit=cfg.rejection_ledger_window)
-        sim_block = sim_store.render_for_prompt(
-            current_model=model,
-            current_provider=provider,
-            current_domain=domain,
+        sim_block = (
+            sim_store.render_for_prompt(
+                current_model=model,
+                current_provider=provider,
+                current_domain=domain,
+            )
+            if cfg.sim_history_enabled
+            else ""
         )
         regret_block = bundle.to_prompt_block(
             rejection_entries=rejections,
@@ -809,6 +813,7 @@ class SimGuardRuntime:
                 {
                     "session_id": session_id,
                     "mode": "override",
+                    "sim_history_enabled": cfg.sim_history_enabled,
                     "skill": skill_name,
                     "round": recorded["round"],
                     "promoted": effective_promoted,
@@ -827,6 +832,7 @@ class SimGuardRuntime:
                     {
                         "session_id": session_id,
                         "mode": "override",
+                        "sim_history_enabled": cfg.sim_history_enabled,
                         "round": recorded["round"],
                         "problem_id": recorded["problem_id"],
                         "skills": [skill_name],
@@ -972,6 +978,7 @@ class SimGuardRuntime:
                 {
                     "session_id": session_id,
                     "mode": "augment+gate",
+                    "sim_history_enabled": cfg.sim_history_enabled,
                     "skill": skill_name,
                     "round": recorded["round"],
                     "promoted": gate.promoted,
@@ -990,6 +997,7 @@ class SimGuardRuntime:
                     {
                         "session_id": session_id,
                         "mode": "augment+gate",
+                        "sim_history_enabled": cfg.sim_history_enabled,
                         "round": recorded["round"],
                         "problem_id": recorded["problem_id"],
                         "skills": [skill_name],
