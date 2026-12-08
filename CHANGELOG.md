@@ -4,7 +4,7 @@ All notable changes to `hermes-sim-guard` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - 2026-12-08
+## [0.2.1] - 2026-12-08
 
 ### Added
 - **`sim_history_enabled` config knob** (`default: true` in `plugin.yaml`, `config.py`, `constants.py`): First-class toggle to suppress injecting SIM root-cause experiment history into `pre_background_review` (`augment+gate` and `override` modes) and `pre_curator_run` prompts while keeping GUARD regret bundles, Soft-HURT gating, and telemetry identical — enabling clean paired history-on vs history-off A/B ablations against the same pre-populated profile without wiping `sim_memory.json`.
