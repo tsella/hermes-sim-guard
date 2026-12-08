@@ -1,5 +1,5 @@
 name: hermes-sim-guard
-version: 0.2.0
+version: 0.3.0
 manifest_version: 2
 description: Continual skill self-improvement via SIM (arXiv:2611.18856) + GUARD (arXiv:2611.23476) with rolling Pre/Post attribution and /hermes-sim-stats telemetry
 author: Hermes User
@@ -78,6 +78,10 @@ config_schema:
     type: bool
     default: true
     description: "Automatically roll back skill edits rejected by the Soft-HURT gate via skill_manage"
+  sim_history_enabled:
+    type: bool
+    default: true
+    description: "Inject SIM root-cause experiment history into background review, override distillation, and curator prompts (set false for history-off paired A/B ablations while keeping GUARD checks identical)"
   checklist_min_tool_calls:
     type: int
     default: 1
